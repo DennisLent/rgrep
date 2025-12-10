@@ -9,3 +9,8 @@ edition = "2021"
 regex = "1.10"
 rayon = "1.7"
 argparse = "0.2.2"
+glob = "0.3"
+
+[dev-dependencies]
+assert_cmd = "2.0"
+tempfile = "3.8"

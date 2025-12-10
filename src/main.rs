@@ -1,133 +1,120 @@
-use argparse::{ArgumentParser, List, Store, StoreTrue};
-use regex::bytes::Regex;
+use glob::Pattern;
+use rayon::ThreadPoolBuilder;
+use regex::bytes::{Regex, RegexBuilder};
+use std::io::IsTerminal;
 use std::path::PathBuf;
+use std::process;
+use std::time::Instant;
 
-mod grep;
-use grep::{grep_rayon_directory, grep_rayon_file};
+mod args;
 mod result;
+mod search;
 
-#[derive(Debug)]
-struct Args {
-    // The regex pattern provided
-    regex: String,
+use args::Args;
+use search::{grep_rayon_directory, grep_rayon_file, grep_stdin, SearchContext};
 
-    // The paths to be searched
-    paths: Vec<String>,
+fn build_regex(args: &Args) -> Regex {
+    let mut pattern = if args.fixed_strings {
+        regex::escape(&args.regex)
+    } else {
+        args.regex.clone()
+    };
 
-    // determine if it will be a search in a directory or a file
-    recursive: bool,
+    if args.word_regexp {
+        pattern = format!(r"\b(?:{})\b", pattern);
+    }
 
-    // print filenames only
-    filename_only: bool,
+    if args.line_regexp {
+        pattern = format!(r"^(?:{})$", pattern);
+    }
 
-    // print lines and line numbers
-    linenumbers: bool,
-
-    // print only the count of matching lines
-    linecount: bool,
-
-    // print lines that are not matching
-    inverse: bool,
-
-    // how many lines to print after the match
-    context_lines: Option<usize>,
+    let mut builder = RegexBuilder::new(&pattern);
+    builder.case_insensitive(args.ignore_case);
+    builder.build().expect("Regex pattern is invalid")
 }
 
-impl Args {
-    //function to parse arguments from the command line and store them in a struct
-    fn parse() -> Args {
-        // intialize an empty argument struct
-        let mut args = Args {
-            regex: String::new(),
-            paths: Vec::new(),
-            recursive: false,
-            filename_only: false,
-            linenumbers: false,
-            linecount: false,
-            inverse: false,
-            context_lines: None,
-        };
-
-        let mut lines: usize = 0;
-
-        {
-            // check all the options to create the arguments struct
-            let mut parser = ArgumentParser::new();
-            parser.set_description("===== A simple grep tool built uing Rust =====");
-
-            parser
-                .refer(&mut args.regex)
-                .add_argument("regexPattern", Store, "Regex pattern to search for")
-                .required();
-
-            parser
-                .refer(&mut args.paths)
-                .add_argument("path", List, "Path to file or directory")
-                .required();
-
-            parser
-                .refer(&mut args.recursive)
-                .add_option(&["-r"], StoreTrue, "Search a directory");
-
-            parser.refer(&mut args.filename_only).add_option(
-                &["-l"],
-                StoreTrue,
-                "Print filenames only",
-            );
-
-            parser.refer(&mut args.linenumbers).add_option(
-                &["-n"],
-                StoreTrue,
-                "Print lines with match and linenumbers",
-            );
-
-            parser.refer(&mut args.linecount).add_option(
-                &["-c"],
-                StoreTrue,
-                "Print count of lines with matching criteria",
-            );
-
-            parser.refer(&mut args.inverse).add_option(
-                &["-v"],
-                StoreTrue,
-                "Print lines with no match match (inverse search)",
-            );
-
-            parser
-                .refer(&mut lines)
-                .add_option(&["-A"], Store, "Print n lines after the match");
-
-            parser.parse_args_or_exit();
-        }
-        args.context_lines = if lines > 0 { Some(lines) } else { None };
-
-        args
-    }
+fn build_patterns(list: &[String]) -> Vec<Pattern> {
+    list.iter()
+        .map(|p| Pattern::new(p).expect("Invalid glob pattern"))
+        .collect()
 }
 
 fn main() {
     let args = Args::parse();
+    let start_time = Instant::now();
 
-    println!("{:?}", args);
+    let regex = build_regex(&args);
 
-    if args.paths.is_empty() || args.regex.is_empty() {
-        println!("Regex pattern and Path are necessary");
-    }
-
-    let regex = Regex::new(&args.regex).unwrap();
+    let read_from_stdin = args.paths.is_empty();
 
     // Get the paths that we should search
-    let paths = if args.paths.is_empty() {
-        //If no paths were provided, we search the current path
-        vec![std::env::current_dir().unwrap()]
+    let paths: Vec<PathBuf> = if read_from_stdin {
+        Vec::new()
     } else {
         // Take all paths from the command line arguments, and map the paths to create PathBufs
         args.paths.iter().map(PathBuf::from).collect()
     };
 
-    //match args to determine the function
-    match args.recursive{
-        true => grep_rayon_directory(paths, &regex, args),
-        false => grep_rayon_file(paths, &regex, args),
+    let include_patterns = build_patterns(&args.include);
+    let exclude_patterns = build_patterns(&args.exclude);
+
+    let multiple_paths = !read_from_stdin && (paths.len() > 1 || args.recursive);
+    let show_filename = args.with_filename || (!args.no_filename && multiple_paths);
+
+    let is_tty = std::io::stdout().is_terminal();
+    let color_enabled = match args.color.as_deref() {
+        Some("always") => true,
+        Some("never") => false,
+        Some("auto") | None => is_tty,
+        _ => is_tty,
+    };
+
+    let ctx = SearchContext {
+        regex: &regex,
+        args: &args,
+        includes: &include_patterns,
+        excludes: &exclude_patterns,
+        show_filename,
+        color_enabled,
+    };
+
+    let thread_pool = if args.no_parallel {
+        None
+    } else if let Some(jobs) = args.jobs {
+        Some(
+            ThreadPoolBuilder::new()
+                .num_threads(jobs)
+                .build()
+                .expect("Failed to build thread pool"),
+        )
+    } else {
+        None
+    };
+
+    // Match args to determine the function and collect results
+    let result = if read_from_stdin {
+        grep_stdin(&ctx)
+    } else if args.recursive {
+        grep_rayon_directory(paths, &ctx, thread_pool)
+    } else {
+        grep_rayon_file(paths, &ctx, thread_pool)
+    };
+
+    let exit_code = if result.errors {
+        2
+    } else if result.matches > 0 {
+        0
+    } else {
+        1
+    };
+
+    if args.stats {
+        let elapsed = start_time.elapsed();
+        println!(
+            "files scanned: {}, lines processed: {}, matches: {}, time: {:.2?}",
+            result.files, result.lines, result.matches, elapsed
+        );
     }
+
+    process::exit(exit_code as i32);
 }
