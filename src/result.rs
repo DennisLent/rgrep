@@ -1,18 +1,15 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::Args;
-
 // class used to envelope the result which will display the requested lines
 // this class is used for recursive search as it has to find the lines from the content
 #[derive(Debug)]
 pub struct ResultDirectory<'a> {
     pub start: usize,
     pub end: usize,
-    pub content: &'a Vec<u8>,
+    pub content: &'a [u8],
     pub path: &'a PathBuf,
     pub count: usize,
-    pub args: &'a Args,
 }
 
 impl<'a> fmt::Display for ResultDirectory<'a> {
@@ -53,7 +50,7 @@ impl<'a> fmt::Display for ResultDirectory<'a> {
 // this class is used for single files, as it can just take the lines to print
 #[derive(Debug)]
 pub struct ResultFile<'a> {
-    pub line: &'a String,
+    pub line: &'a str,
     pub path: &'a PathBuf,
     pub count: usize,
 }

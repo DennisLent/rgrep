@@ -1,0 +1,64 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_NAME="rgrep"
+          TARGET="${{ matrix.target }}"
+          ARTIFACT_DIR="dist"
+          mkdir -p "$ARTIFACT_DIR"
+
+          if [[ "$TARGET" == *"windows"* ]]; then
+            BIN_PATH="target/${TARGET}/release/${BIN_NAME}.exe"
+            ARCHIVE="${BIN_NAME}-${TARGET}.zip"
+            cp "$BIN_PATH" "$ARTIFACT_DIR"/
+            (cd "$ARTIFACT_DIR" && zip "$ARCHIVE" "${BIN_NAME}.exe")
+          else
+            BIN_PATH="target/${TARGET}/release/${BIN_NAME}"
+            ARCHIVE="${BIN_NAME}-${TARGET}.tar.gz"
+            cp "$BIN_PATH" "$ARTIFACT_DIR"/
+            (cd "$ARTIFACT_DIR" && tar czf "$ARCHIVE" "${BIN_NAME}")
+          fi
+
+          echo "ARCHIVE_PATH=$ARTIFACT_DIR/$ARCHIVE" >> "$GITHUB_ENV"
+
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v1
+        with:
+          files: ${{ env.ARCHIVE_PATH }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
